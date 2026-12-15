@@ -261,7 +261,7 @@ class TestAdminUsageAPI:
             {'id': 1, 'puzzle_number': '29001', 'api_calls': 28,
              'input_tokens': 14000, 'output_tokens': 5600,
              'total_tokens': 19600, 'estimated_cost_usd': Decimal('0.126'),
-             'model': 'claude-sonnet-4-20250514',
+             'model': 'claude-opus-5-5',
              'created_at': '2025-02-06T10:00:00'},
         ]
         mock_db.fetchone.return_value = {

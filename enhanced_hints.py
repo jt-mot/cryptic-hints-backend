@@ -11,12 +11,8 @@ import json
 import time
 from typing import List, Dict, Optional, Tuple
 
-# Try to import requests for API calls
-try:
-    import requests
-    REQUESTS_AVAILABLE = True
-except ImportError:
-    REQUESTS_AVAILABLE = False
+import claude_client
+from claude_client import ask_claude
 
 
 # Comprehensive cryptic crossword technique patterns
@@ -178,14 +174,13 @@ class AuthorStyleDetector:
 class EnhancedHintGenerator:
     """Generate progressive hints with author-aware parsing and Claude AI"""
 
-    # Claude Sonnet pricing (per token)
-    COST_PER_INPUT_TOKEN = 3.0 / 1_000_000   # $3 per million input tokens
-    COST_PER_OUTPUT_TOKEN = 15.0 / 1_000_000  # $15 per million output tokens
+    # Pricing for the configured model (see claude_client.py)
+    COST_PER_INPUT_TOKEN = claude_client.COST_PER_INPUT_TOKEN
+    COST_PER_OUTPUT_TOKEN = claude_client.COST_PER_OUTPUT_TOKEN
 
     def __init__(self, use_claude: bool = True):
         self.style_detector = AuthorStyleDetector()
         self.use_claude = use_claude
-        self.api_key = os.environ.get('ANTHROPIC_API_KEY')
         # Token usage tracking
         self.total_api_calls = 0
         self.total_input_tokens = 0
@@ -228,7 +223,7 @@ class EnhancedHintGenerator:
                     'No explanation available.']
 
         # Try Claude API first if enabled and available
-        if self.use_claude and self.api_key and REQUESTS_AVAILABLE:
+        if self.use_claude and claude_client.is_configured():
             # Log what we're sending to Claude
             if os.environ.get('DEBUG_HINTS'):
                 print(f"      DEBUG: Expert text length: {len(full_text)} chars")
@@ -246,10 +241,8 @@ class EnhancedHintGenerator:
             # Log why Claude is not being used
             if not self.use_claude:
                 print(f"      Claude API: Disabled")
-            elif not self.api_key:
+            else:
                 print(f"      Claude API: No ANTHROPIC_API_KEY set")
-            elif not REQUESTS_AVAILABLE:
-                print(f"      Claude API: requests library not available")
 
         # Fallback to regex-based hint generation
         return self._generate_hints_with_regex(full_text, hint_paragraphs, definitions, author,
@@ -308,82 +301,31 @@ Format: "Answer: [ANSWER] | [parsing explanation]"
 Respond with ONLY a JSON object:
 {{"hint1": "...", "hint2": "...", "hint3": "...", "hint4": "..."}}"""
 
-            request_body = {
-                "model": "claude-sonnet-4-20250514",
-                "max_tokens": 1000,
-                "messages": [{"role": "user", "content": prompt}]
-            }
-            request_headers = {
-                "Content-Type": "application/json",
-                "x-api-key": self.api_key,
-                "anthropic-version": "2023-06-01"
-            }
-
-            # Retry up to 3 times with backoff for transient failures
-            last_error = None
+            # Up to 3 attempts: retries only cover unparseable replies
+            # (the SDK itself retries rate limits, server errors and timeouts).
             for attempt in range(3):
-                try:
-                    response = requests.post(
-                        "https://api.anthropic.com/v1/messages",
-                        headers=request_headers,
-                        json=request_body,
-                        timeout=30
-                    )
-
-                    if response.status_code == 200:
-                        data = response.json()
-
-                        # Track token usage from API response
-                        usage = data.get('usage', {})
-                        input_tokens = usage.get('input_tokens', 0)
-                        output_tokens = usage.get('output_tokens', 0)
-                        self.total_api_calls += 1
-                        self.total_input_tokens += input_tokens
-                        self.total_output_tokens += output_tokens
-                        self.model_used = data.get('model', 'claude-sonnet-4-20250514')
-
-                        if data.get('content') and len(data['content']) > 0:
-                            text = data['content'][0].get('text', '')
-
-                            # Parse JSON from response - try multiple extraction strategies
-                            hints_data = self._parse_hints_json(text)
-                            if hints_data:
-                                return [
-                                    hints_data.get('hint1', ''),
-                                    hints_data.get('hint2', ''),
-                                    hints_data.get('hint3', ''),
-                                    hints_data.get('hint4', '')
-                                ]
-
-                            # JSON parsing failed - log the raw response for debugging
-                            preview = text[:150] if text else '(empty)'
-                            raise json.JSONDecodeError(
-                                f"Could not extract JSON from response: {preview}", text or '', 0
-                            )
-
-                    # Retry on rate limit (429) or server errors (5xx)
-                    if response.status_code in (429, 500, 502, 503, 529):
-                        wait = 2 ** attempt
-                        print(f"      Claude API: Status {response.status_code}, retrying in {wait}s...")
-                        time.sleep(wait)
-                        continue
-
-                    # Non-retryable error
-                    print(f"      Claude API error: Status {response.status_code} - {response.text[:200]}")
+                result = ask_claude(prompt)
+                if result is None:
                     return None
 
-                except requests.exceptions.Timeout:
-                    wait = 2 ** attempt
-                    print(f"      Claude API timeout (attempt {attempt + 1}/3), retrying in {wait}s...")
-                    time.sleep(wait)
-                    last_error = "timeout"
-                except json.JSONDecodeError as e:
-                    print(f"      Claude API JSON parse error: {e} - retrying...")
-                    last_error = str(e)
-                    time.sleep(1)
+                self.total_api_calls += 1
+                self.total_input_tokens += result.input_tokens
+                self.total_output_tokens += result.output_tokens
+                self.model_used = result.model
 
-            if last_error:
-                print(f"      Claude API failed after 3 attempts ({last_error}) - falling back to regex")
+                hints_data = self._parse_hints_json(result.text)
+                if hints_data:
+                    return [
+                        hints_data.get('hint1', ''),
+                        hints_data.get('hint2', ''),
+                        hints_data.get('hint3', ''),
+                        hints_data.get('hint4', '')
+                    ]
+
+                preview = result.text[:150] if result.text else '(empty)'
+                print(f"      Claude API: could not parse JSON (attempt {attempt + 1}/3): {preview}")
+
+            print("      Claude API failed after 3 attempts - falling back to regex")
 
         except Exception as e:
             print(f"      Claude API error: {e} - falling back to regex")
