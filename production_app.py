@@ -21,6 +21,7 @@ from psycopg2.extras import RealDictCursor
 import html as html_module
 import json
 from datetime import datetime, date, timedelta
+from claude_client import ask_claude
 import os
 import secrets
 import smtplib
@@ -2276,7 +2277,7 @@ def _lookup_danword(req, clue, answer_len):
         return set()
 
 
-def _solve_with_claude(req, api_key, clue, answer_len):
+def _solve_with_claude(clue, answer_len):
     """Ask Claude to solve the cryptic clue. Returns a list of candidate answers."""
     prompt = (
         'You are an expert cryptic crossword solver. '
@@ -2287,31 +2288,17 @@ def _solve_with_claude(req, api_key, clue, answer_len):
         'Return ONLY a JSON array of uppercase strings, no explanation, no markdown.\n'
         'Example: ["FIRST", "SECOND", "THIRD"]'
     )
+    result = ask_claude(prompt, max_tokens=4000, effort='medium')
+    if result is None:
+        return []
     try:
-        resp = req.post(
-            'https://api.anthropic.com/v1/messages',
-            headers={
-                'Content-Type': 'application/json',
-                'x-api-key': api_key,
-                'anthropic-version': '2023-06-01',
-            },
-            json={
-                'model': 'claude-sonnet-4-6-20250514',
-                'max_tokens': 200,
-                'messages': [{'role': 'user', 'content': prompt}],
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        result = resp.json()
-        raw = ''.join(b.get('text', '') for b in result.get('content', []))
-        raw = raw.replace('```json', '').replace('```', '').strip()
+        raw = result.text.replace('```json', '').replace('```', '').strip()
         candidates = json.loads(raw)
         if not isinstance(candidates, list):
             return []
         candidates = [c.upper().replace(' ', '') for c in candidates if isinstance(c, str)]
         return [c for c in candidates if len(c) == answer_len]
-    except Exception:
+    except (json.JSONDecodeError, AttributeError):
         return []
 
 
@@ -2337,7 +2324,7 @@ def check_clue():
     guess_len = len(guess)
 
     # Step 1: Ask Claude to solve the clue
-    claude_answers = _solve_with_claude(req, api_key, clue, guess_len)
+    claude_answers = _solve_with_claude(clue, guess_len)
 
     # Step 2: Look up verification sources in parallel-ish (sequential but fast)
     dataset_answers = _lookup_cryptics_dataset(req, clue, guess_len)
@@ -2395,7 +2382,6 @@ def admin_synonyms():
 @login_required
 def extract_synonyms():
     """Proxy endpoint for Claude API to extract synonyms from clue text."""
-    import requests as req
 
     api_key = os.environ.get('ANTHROPIC_API_KEY')
     if not api_key:
@@ -2414,30 +2400,14 @@ def extract_synonyms():
         'No markdown, no extra text.\n\n' + text
     )
 
+    result = ask_claude(prompt, max_tokens=8000)
+    if result is None:
+        return jsonify({'success': False, 'message': 'Claude API request failed - check server logs'}), 502
     try:
-        resp = req.post(
-            'https://api.anthropic.com/v1/messages',
-            headers={
-                'Content-Type': 'application/json',
-                'x-api-key': api_key,
-                'anthropic-version': '2023-06-01',
-            },
-            json={
-                'model': 'claude-sonnet-4-6-20250514',
-                'max_tokens': 1000,
-                'messages': [{'role': 'user', 'content': prompt}],
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        result = resp.json()
-        raw = ''.join(b.get('text', '') for b in result.get('content', []))
-        raw = raw.replace('```json', '').replace('```', '').strip()
+        raw = result.text.replace('```json', '').replace('```', '').strip()
         synonyms = json.loads(raw)
         return jsonify({'success': True, 'synonyms': synonyms})
-    except req.RequestException as e:
-        return jsonify({'success': False, 'message': f'API request failed: {e}'}), 502
-    except (json.JSONDecodeError, KeyError) as e:
+    except json.JSONDecodeError as e:
         return jsonify({'success': False, 'message': f'Failed to parse API response: {e}'}), 500
 
 
