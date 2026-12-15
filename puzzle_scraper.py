@@ -5,6 +5,7 @@ Fetches puzzles from Guardian and extracts hints from fifteensquared.net
 With improved timeout handling and retry logic
 """
 
+import os
 import requests
 from bs4 import BeautifulSoup
 import json
@@ -18,6 +19,16 @@ from grid_builder import GridBuilder
 
 
 
+# A complete, current browser header set. The old truncated User-Agent
+# ("...AppleWebKit/537.36" with no browser name) is a common bot-filter trigger.
+BROWSER_HEADERS = {
+    'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-GB,en;q=0.9',
+}
+
+
 class GuardianScraper:
     """Scrapes puzzle data from Guardian website"""
 
@@ -27,14 +38,18 @@ class GuardianScraper:
         'quiptic': 'quiptic',
     }
 
+    API_URL = "https://content.guardianapis.com/crosswords/{path}/{number}"
+
     def __init__(self):
         self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        })
+        self.session.headers.update(BROWSER_HEADERS)
 
     def fetch_puzzle(self, puzzle_number: str, puzzle_type: str = 'cryptic') -> Optional[Dict]:
-        """Fetch puzzle from Guardian with retry logic
+        """Fetch a puzzle from the Guardian.
+
+        Tries the public puzzle page first. If the Guardian blocks it (403/429)
+        or the page has no crossword data, falls back to the official Guardian
+        Content API, which needs a free key in GUARDIAN_API_KEY.
 
         Args:
             puzzle_number: The puzzle number to fetch
@@ -44,68 +59,106 @@ class GuardianScraper:
             return {'error': f'Unknown puzzle type: {puzzle_type}'}
 
         url_path = self.PUZZLE_TYPES[puzzle_type]
+        page_error = None
+        puzzle_data = self._fetch_from_page(url_path, puzzle_number)
+        if isinstance(puzzle_data, str):
+            page_error, puzzle_data = puzzle_data, None
+
+        if puzzle_data is None:
+            print(f"Guardian page unavailable ({page_error}) - trying Guardian Content API")
+            puzzle_data = self._fetch_from_api(url_path, puzzle_number)
+            if isinstance(puzzle_data, str):
+                return {'error': f'Guardian page: {page_error}. Guardian API: {puzzle_data}'}
+
+        result = self._build_result(puzzle_data, puzzle_number, puzzle_type)
+        print(f"✓ Successfully fetched {len(result['clues'])} clues from Guardian")
+        return result
+
+    def _fetch_from_page(self, url_path: str, puzzle_number: str):
+        """Return crossword data dict from the puzzle web page, or an error string."""
         url = f"https://www.theguardian.com/crosswords/{url_path}/{puzzle_number}"
-        
+        error = 'unknown error'
         for attempt in range(3):
             try:
-                print(f"Fetching Guardian {puzzle_type} {puzzle_number}... (attempt {attempt + 1}/3)")
+                print(f"Fetching {url} (attempt {attempt + 1}/3)")
                 response = self.session.get(url, timeout=30)
+                if response.status_code in (401, 403, 429):
+                    # Blocked - retrying straight away won't help
+                    return f'blocked by Guardian (HTTP {response.status_code})'
                 response.raise_for_status()
-                
+
                 soup = BeautifulSoup(response.content, 'html.parser')
                 island = soup.find('gu-island', attrs={'name': 'CrosswordComponent'})
-                
-                if not island:
-                    return {'error': 'Could not find crossword data on page'}
-                
-                props_json = island.get('props')
-                if not props_json:
-                    return {'error': 'No props attribute found'}
-                
-                props = json.loads(props_json)
-                puzzle_data = props.get('data', {})
-                
-                # Format publication name based on puzzle type
-                publication_name = 'Guardian Quiptic' if puzzle_type == 'quiptic' else 'Guardian'
+                if not island or not island.get('props'):
+                    return 'could not find crossword data on page'
+                return json.loads(island['props']).get('data', {})
 
-                result = {
-                    'publication': publication_name,
-                    'puzzle_type': puzzle_type,
-                    'puzzle_number': str(puzzle_data.get('number', puzzle_number)),
-                    'setter': puzzle_data.get('creator', {}).get('name', 'Unknown'),
-                    'date': self._parse_date(puzzle_data.get('date')),
-                    'dimensions': puzzle_data.get('dimensions', {'rows': 15, 'cols': 15}),
-                    'entries': puzzle_data.get('entries', []),  # Keep full entries for grid builder
-                    'clues': []
-                }
-                
-                for entry in puzzle_data.get('entries', []):
-                    clue = {
-                        'clue_number': str(entry.get('number', '')),
-                        'direction': entry.get('direction', 'across'),
-                        'clue_text': entry.get('clue', ''),
-                        'answer': entry.get('solution', ''),
-                        'enumeration': self._build_enumeration(entry)
-                    }
-                    result['clues'].append(clue)
-                
-                print(f"✓ Successfully fetched {len(result['clues'])} clues from Guardian")
-                return result
-                
             except requests.exceptions.Timeout:
-                print(f"⏱️ Guardian timeout on attempt {attempt + 1}")
-                if attempt < 2:
-                    time.sleep(2)
+                error = 'timed out'
             except Exception as e:
-                print(f"Error fetching Guardian: {e}")
-                if attempt < 2:
-                    time.sleep(2)
-                else:
-                    return {'error': str(e)}
-        
-        return {'error': 'Failed to fetch from Guardian after 3 attempts'}
-    
+                error = str(e)
+            print(f"   Guardian page error: {error}")
+            if attempt < 2:
+                time.sleep(2)
+        return error
+
+    def _fetch_from_api(self, url_path: str, puzzle_number: str):
+        """Return crossword data dict from the Guardian Content API, or an error string."""
+        api_key = os.environ.get('GUARDIAN_API_KEY')
+        if not api_key:
+            return ('GUARDIAN_API_KEY is not set (get a free key at '
+                    'https://open-platform.theguardian.com/access/)')
+        url = self.API_URL.format(path=url_path, number=puzzle_number)
+        try:
+            response = requests.get(url, params={'api-key': api_key, 'show-fields': 'all'},
+                                    timeout=30)
+            if response.status_code in (401, 403):
+                return f'API key rejected (HTTP {response.status_code})'
+            if response.status_code == 404:
+                return 'puzzle not found'
+            response.raise_for_status()
+            content = response.json().get('response', {}).get('content', {})
+            crossword = content.get('crossword')
+            if not crossword or not crossword.get('entries'):
+                return f'no crossword data in API response (keys: {sorted(content)[:15]})'
+            return crossword
+        except Exception as e:
+            return str(e)
+
+    def _build_result(self, puzzle_data: Dict, puzzle_number: str, puzzle_type: str) -> Dict:
+        """Normalise crossword data (from the page or the API) into our format."""
+        publication_name = 'Guardian Quiptic' if puzzle_type == 'quiptic' else 'Guardian'
+        entries = puzzle_data.get('entries', [])
+        for entry in entries:
+            # The API may use upper-case directions; the page uses lower-case
+            entry['direction'] = str(entry.get('direction', 'across')).lower()
+
+        result = {
+            'publication': publication_name,
+            'puzzle_type': puzzle_type,
+            'puzzle_number': str(puzzle_data.get('number', puzzle_number)),
+            'setter': (puzzle_data.get('creator') or {}).get('name', 'Unknown'),
+            'date': self._parse_date(puzzle_data.get('date')),
+            'dimensions': puzzle_data.get('dimensions', {'rows': 15, 'cols': 15}),
+            'entries': entries,  # Keep full entries for grid builder
+            'clues': []
+        }
+        for entry in entries:
+            result['clues'].append({
+                'clue_number': str(entry.get('number', '')),
+                'direction': entry['direction'],
+                'clue_text': entry.get('clue', ''),
+                'answer': entry.get('solution', ''),
+                'enumeration': self._build_enumeration(entry)
+            })
+        return result
+
     def _parse_date(self, timestamp) -> str:
+        # The page gives milliseconds; the API may give {"dateTime": ms, "iso8601": ...}
+        if isinstance(timestamp, dict):
+            timestamp = timestamp.get('dateTime') or timestamp.get('iso8601')
+        if isinstance(timestamp, str):
+            return timestamp[:10]
         if timestamp:
             try:
                 dt = datetime.fromtimestamp(timestamp / 1000)
@@ -170,9 +223,7 @@ class FifteensquaredScraper:
 
     def __init__(self):
         self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        })
+        self.session.headers.update(BROWSER_HEADERS)
 
     @staticmethod
     def _match_definitions(hint_buffer, all_definitions_by_text):

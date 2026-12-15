@@ -2777,23 +2777,44 @@ def import_puzzle():
 # ---------------------------------------------------------------------------
 
 def _discover_latest_puzzle_number(puzzle_type='cryptic'):
-    """Fetch the Guardian crosswords series page and find the latest puzzle number."""
+    """Find the latest Guardian puzzle number.
+
+    Tries the Guardian series web page first, then the Guardian Content API
+    (needs GUARDIAN_API_KEY) if the page is blocked.
+    """
+    import re as _re
     import requests as req
+    from puzzle_scraper import BROWSER_HEADERS
     series = 'quiptic' if puzzle_type == 'quiptic' else 'cryptic'
-    url = f'https://www.theguardian.com/crosswords/series/{series}'
+    # Links/ids look like /crosswords/cryptic/29940 or crosswords/cryptic/29940
+    pattern = rf'crosswords/{series}/(\d+)'
+
+    def latest_in(text):
+        numbers = [int(m) for m in _re.findall(pattern, text)]
+        return str(max(numbers)) if numbers else None
+
     try:
-        resp = req.get(url, timeout=30, headers={
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        })
+        resp = req.get(f'https://www.theguardian.com/crosswords/series/{series}',
+                       timeout=30, headers=BROWSER_HEADERS)
         resp.raise_for_status()
-        # Links look like /crosswords/cryptic/29940
-        import re as _re
-        pattern = rf'/crosswords/{series}/(\d+)'
-        numbers = [int(m) for m in _re.findall(pattern, resp.text)]
-        if numbers:
-            return str(max(numbers))
+        found = latest_in(resp.text)
+        if found:
+            return found
     except Exception as e:
-        print(f"[auto-import] Failed to discover latest puzzle number: {e}")
+        print(f"[auto-import] Guardian series page failed: {e}")
+
+    api_key = os.environ.get('GUARDIAN_API_KEY')
+    if not api_key:
+        print("[auto-import] GUARDIAN_API_KEY not set - cannot use Guardian API fallback")
+        return None
+    try:
+        resp = req.get(f'https://content.guardianapis.com/crosswords/series/{series}',
+                       params={'api-key': api_key, 'order-by': 'newest', 'page-size': 10},
+                       timeout=30)
+        resp.raise_for_status()
+        return latest_in(resp.text)
+    except Exception as e:
+        print(f"[auto-import] Guardian API failed: {e}")
     return None
 
 
